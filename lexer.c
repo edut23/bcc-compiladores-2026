@@ -49,8 +49,9 @@ void skipcomments(FILE *tape)
 				line++;
 
 			if (head == EOF) { /* { sem } */
-				fprintf(stderr, "comentário não fechado na linha %d\n", startline);
+				fprintf(stderr, "comentario nao fechado na linha %d\n", startline);
 				has_error = 1;
+				syn_errors++;
 				return;
 			}
 		}
@@ -160,28 +161,51 @@ int isRELOP(FILE *tape)
 	return lexeme[0] = 0;
 }
 
-/* NUM: lê com %lg e classifica UINT (sem . / E) ou FLT. */
+/* NUM: conserva o lexema cru; FLT se houver '.' ou expoente. */
 int isNUM(FILE *tape)
 {
-	if (isdigit(lexeme[0] = getc(tape))) {
-		double aux;
-		ungetc(lexeme[0], tape);
-		fscanf(tape, "%lg", &aux);
-		sprintf(lexeme, "%lg", aux);
-		int len = strlen(lexeme);
-		for (int i = 0; i < len; i++) {
-			if (lexeme[i] == '.') {
-				return FLT;
-			}
-			if (toupper(lexeme[i]) == 'E') {
-				return FLT;
-			}
-		}
-		return UINT;
+	int c;
+	int i = 0;
+	int is_flt = 0;
+
+	c = getc(tape);
+	if (!isdigit((unsigned char)c)) {
+		ungetc(c, tape);
+		lexeme[0] = 0;
+		return 0;
 	}
-	ungetc(lexeme[0], tape);
-	lexeme[0] = 0;
-	return 0;
+
+	lexeme[i++] = c;
+	while (isdigit((unsigned char)(c = getc(tape))) && i < MAXSTRLEN)
+		lexeme[i++] = c;
+
+	if (c == '.' && i < MAXSTRLEN) {
+		is_flt = 1;
+		lexeme[i++] = c;
+		c = getc(tape);
+		while (isdigit((unsigned char)c) && i < MAXSTRLEN) {
+			lexeme[i++] = c;
+			c = getc(tape);
+		}
+	}
+
+	if ((c == 'e' || c == 'E') && i < MAXSTRLEN) {
+		is_flt = 1;
+		lexeme[i++] = c;
+		c = getc(tape);
+		if ((c == '+' || c == '-') && i < MAXSTRLEN) {
+			lexeme[i++] = c;
+			c = getc(tape);
+		}
+		while (isdigit((unsigned char)c) && i < MAXSTRLEN) {
+			lexeme[i++] = c;
+			c = getc(tape);
+		}
+	}
+
+	ungetc(c, tape);
+	lexeme[i] = 0;
+	return is_flt ? FLT : UINT;
 }
 
 int gettoken(FILE *src)

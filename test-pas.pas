@@ -7,13 +7,18 @@ program test_pas{lexical level 1}(input, output);
 			begin
 				x := c;
 				y := a;
-				z := b;
+				z := b
 			end;{end proc_test_B}
 		begin
+			u := 1.0;
+			proc_test_B(a)
 		end;
 
 	begin
-		proc_test_A(a, b, u, v)
+		a := 1;
+		b := 2;
+		c := 3;
+		proc_test_A(a, b, c, 1.5, 2.5);
 		if a = b then
 			begin
 				a := a + b + 3;

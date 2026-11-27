@@ -1,6 +1,7 @@
 *.o
 *.exe
 .vscode
+.cursor/
 compile_flags.txt
 *.kdev4
 mybc
