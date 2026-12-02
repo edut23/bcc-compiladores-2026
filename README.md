@@ -2,7 +2,12 @@
 
 Compilador Pascal (recorte MyPas) da disciplina de **Compiladores**. Gera assembly **x86-64 GAS (AT&T)** executável: o arquivo de saída é texto assembly (não um binário). Com `as` + `gcc` (ou link equivalente) monta e liga um programa cujo `main` devolve o valor da variável `resultado` no código de saída do processo.
 
-**Integrantes:** Edu Teodoro · Rafa (rafa-dk)
+**Integrantes do Grupo 6**
+
+191151068 - Edu Teodoro Batista
+191150071 - Eric Monteiro Perdigão
+221153781 - Henrique Gomes de Oliveira Sanches
+221153217 - Rafael Daiki Kaneko
 
 O executável chama-se `mypas`. Cabeçalhos em `include/`.
 
@@ -64,7 +69,7 @@ gcc -o prog out.o
 | 04 | `04_correto_subprogramas.pas` | exit **41** |
 | 05 | `05_correto_escopos.pas` | exit **117** |
 | 06 | `06_erro_comentario.pas` | syn≥1; sem `.s` válido |
-| 07 | `07_erro_sintaxe_recuperacao.pas` | **vários** syn_errors (≥2); sem travar |
+| 07 | `07_erro_sintaxe_recuperacao.pas` | **3** syn_errors (os 3 buracos); sem travar |
 | 08 | `08_erro_tipos.pas` | vários sem_errors (tipos / BOOL em IF) |
 | 09 | `09_erro_simbolos_nao_declarados.pas` | 2× não declarado |
 | 10 | `10_erro_escopo_redeclaracao.pas` | redeclarado + uso fora de escopo |
@@ -84,7 +89,7 @@ Nos corretos, o programa principal declara `resultado: integer` e o epílogo de 
 | Parâmetro `VAR` | passa **endereço** (`leaq` + `pushq`); callee usa indireção |
 | Função | chamada como fator; retorno em `%eax` / `%xmm0`; `nome := expr` preenche slot de retorno |
 | Labels GAS de procedures | prefixo `P_` (ex.: `P_externa`) |
-| Literais float | bits IEEE (`movl`/`movd` ou `movabsq`/`movq`) — portável PE/ELF |
+| Literais float | bits IEEE (`movl`/`movd` ou `movabsq`/`movq`) — portável |
 | Relacionais float | `setcc` **antes** de `addq $8` (flags do `ucomi*` não podem ser clobberadas) |
 
 ### Limitações honestas
