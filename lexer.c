@@ -1,4 +1,23 @@
-// Reconhece identificadores, literais, :=, relacionais e ignora espaços/comentários.
+/*
+ * lexer.c — analisador léxico do MyPas
+ * ====================================
+ *
+ * Transforma o arquivo-fonte em uma sequência de tokens para o parser.
+ * Globais exportadas:
+ *   lexeme[]  — texto do último token (sempre útil em mensagens/codegen)
+ *   line      — linha atual (newline conta em skipspaces)
+ *
+ * Ordem em gettoken (FIRST léxico):
+ *   1. skipcomments (+ skipspaces)
+ *   2. isID   → keyword ou ID
+ *   3. isNUM  → FLT ou UINT (lexema textual preservado p/ float)
+ *   4. isUINT → fallback quase morto
+ *   5. isASGN → :=
+ *   6. isRELOP → < <= <> > >= =
+ *   7. um caractere ASCII ('; ; . ( ) + - * / …) ou EOF
+ *
+ * Detalhe Pascal: '\n' NÃO é token — só incrementa `line`.
+ */
 
 #include <stdio.h>
 #include <ctype.h>
@@ -11,7 +30,12 @@
 int line = 1;
 char lexeme[MAXSTRLEN+1];
 
-/* Espaços, inclusive quebra de linha (em Pascal newline não é token). */
+/*
+ * skipspaces(tape)
+ * ----------------
+ * Consome todo isspace, inclusive '\n'. Cada newline incrementa `line`
+ * (mensagens de erro usam esse contador).
+ */
 void skipspaces(FILE *tape)
 {
 	int head;
@@ -24,7 +48,14 @@ void skipspaces(FILE *tape)
 	ungetc(head, tape);
 }
 
-/* Comentários Pascal `{ ... }`. `\{` e `\}` são literais. */
+/*
+ * skipcomments(tape)
+ * ------------------
+ * Comentários Pascal `{ ... }`. Dentro do comentário, `\{` e `\}` são
+ * literais (não abrem/fecham). Pode haver vários comentários seguidos.
+ * EOF no meio → stderr + syn_errors++ (teste 06).
+ * Sempre chama skipspaces antes de procurar '{'.
+ */
 void skipcomments(FILE *tape)
 {
 	int head;
@@ -58,7 +89,17 @@ void skipcomments(FILE *tape)
 	}
 }
 
-// ID = [A-Za-z][A-Za-z0-9]*
+/*
+ * isID(tape)
+ * ----------
+ * [A-Za-z][A-Za-z0-9_]*
+ * Se iskeyword(lexeme) ≠ 0 → devolve o enum da keyword (BEGIN, IF, …).
+ * Senão → ID.
+ *
+ * Por isso BEGIN começa em 0x10000: se o enum fosse 0, iskeyword
+ * retornaria 0 e este `if (token = iskeyword(...))` trataria "begin"
+ * como identificador comum.
+ */
 int isID(FILE *tape)
 {
 	if (isalpha((lexeme[0] = getc(tape)))) {
@@ -81,7 +122,10 @@ int isID(FILE *tape)
 	return 0;
 }
 
-// UINT = 0 | [1-9][0-9]*
+/*
+ * isUINT(tape) — fallback só-dígitos (0 | [1-9][0-9]*).
+ * Na prática quase tudo numérico cai em isNUM antes.
+ */
 int isUINT(FILE *tape)
 {
 	lexeme[0] = getc(tape);
@@ -103,7 +147,10 @@ int isUINT(FILE *tape)
 	return 0;
 }
 
-// ASGN = ":="
+/*
+ * isASGN(tape) — reconhece ":=" → ASGN.
+ * Se só viu ':' sem '=', devolve o ':' com ungetc (para o parser).
+ */
 int isASGN(FILE *tape)
 {
 	int head;
@@ -122,6 +169,11 @@ int isASGN(FILE *tape)
 	return 0;
 }
 
+/*
+ * isRELOP(tape) — <  <=  <>  >  >=  =
+ * Tokens compostos (LEQ/NEQ/GEQ) vivem em tokens.h (≥ 1024).
+ * Ops de um char devolvem o próprio ASCII.
+ */
 int isRELOP(FILE *tape)
 {
 	lexeme[0] = getc(tape);
@@ -161,7 +213,15 @@ int isRELOP(FILE *tape)
 	return lexeme[0] = 0;
 }
 
-/* NUM: conserva o lexema cru; FLT se houver '.' ou expoente. */
+/*
+ * isNUM(tape)
+ * -----------
+ * Lê um literal numérico e CONSERVA o texto em lexeme (ex.: "2.0", "1e3").
+ * Tem '.' ou expoente → FLT; senão → UINT.
+ *
+ * Importante p/ codegen: não colapsar float via "%lg" + reprint, senão
+ * "2.0" vira "2" e o parser pensa que é inteiro.
+ */
 int isNUM(FILE *tape)
 {
 	int c;
@@ -208,6 +268,10 @@ int isNUM(FILE *tape)
 	return is_flt ? FLT : UINT;
 }
 
+/*
+ * gettoken(src) — ponto único de entrada do léxico para o parser.
+ * Devolve o código do token e deixa o texto em lexeme[].
+ */
 int gettoken(FILE *src)
 {
 	int token;

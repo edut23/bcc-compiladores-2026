@@ -1,4 +1,26 @@
-// Parser descendente recursivo da sintaxe MyPas.
+/*
+ * parser.c — parser LL(1) + semântica + codegen GAS x86-64 (AT&T)
+ * ==============================================================
+ *
+ * Estrutura do arquivo (para achar rápido na defesa):
+ *   1) Helpers de endereço / static link / load-store
+ *   2) Panic mode (match / sync)
+ *   3) Emissão tipada (float IEEE, convert, oplus/otimes)
+ *   4) program / idlist / block / parmlist
+ *   5) stmt / IF-WHILE-REPEAT / calls / VAR
+ *   6) type / iscompat / is_op_compat
+ *   7) expr / smpexpr (atributos herdado + sintetizado)
+ *
+ * Globais importantes:
+ *   lookahead     — token atual (olhos do compilador)
+ *   syn_errors    — erros de sintaxe (match / fator inválido / comentário)
+ *   sem_errors    — tipos, não declarado, redeclarado, arity…
+ *   lexlevel      — nível léxico atual (1 = programa)
+ *   upper_bound[] — início das entradas da symtab em cada nível
+ *
+ * Ações semânticas: busque no arquivo por "SEM:" e por "[[0]]" / "[[1]]".
+ * Ver também DICIONARIO_FUNCOES.md e FULL_DETAILED.md (guias internos).
+ */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,22 +32,42 @@
 #include <symtab.h>
 #include <keywords.h>
 
-// lookahead is the compiler's eyes on the input stream
-int lookahead;
-int has_error = 0;
+/* --- estado global do parse ------------------------------------------- */
+int lookahead;                 /* token corrente */
+int has_error = 0;             /* flag legada; continuidade = panic + contadores */
 int syn_errors = 0;
 int sem_errors = 0;
 int upper_bound[MAX_LEXICAL_LEVEL];
 int lexlevel = 0;
 
-/* Label do subprograma cujo block está sendo emitido (vazio = programa) */
+/* Label do subprograma cujo block está sendo emitido ("" = programa → main) */
 static char current_proc_label[MAXSTRLEN + 1];
-static int float_label = 0;
+static int current_func_desc = -1; /* índice FUNCTYPE no corpo atual, ou -1 */
+static int float_label = 0;       /* legado; literais agora vão por bits IEEE */
+
+/* Buffer legado de literais adiados (emit_deferred_rodata é no-op no PE) */
+#define MAX_FLOAT_LIT 256
+static char float_lex[MAX_FLOAT_LIT][64];
+static int float_is64[MAX_FLOAT_LIT];
 
 static void emit_load(int type, const char *addr);
 static void emit_store(int type, const char *addr);
+static void emit_lea_sym(int idx);
+static int is_sync_token(int tok);
+static void panic_sync(void);
+static void emit_deferred_rodata(void);
 
-/* Coloca em %rbx o frame pointer do nível decl_level (static link hops) */
+/* ====================================================================== */
+/* 1) Static link, endereços, load/store                                  */
+/* ====================================================================== */
+
+/*
+ * emit_frame_ptr(decl_level)
+ * --------------------------
+ * Deixa em %rbx o %rbp do frame onde o símbolo foi declarado.
+ * hops = lexlevel_atual - decl_level; cada hop = movq 16(%reg), %rbx
+ * (16(%rbp) = static link / access link).
+ */
 static void emit_frame_ptr(int decl_level)
 {
 	int hops = lexlevel - decl_level;
@@ -40,7 +82,10 @@ static void emit_frame_ptr(int decl_level)
 		fprintf(objfile, "\tmovq 16(%%rbx), %%rbx\n");
 }
 
-/* Endereço efetivo do símbolo (com hops se não-local) → buffer "delta(%reg)" */
+/*
+ * sym_addr — monta "delta(%rbp)" ou, se não-local, emite hops e
+ * "delta(%rbx)". fallback só se o símbolo não tem offset (erro).
+ */
 static void sym_addr(int idx, const char *fallback, char *buf, size_t n)
 {
 	int hops;
@@ -58,10 +103,44 @@ static void sym_addr(int idx, const char *fallback, char *buf, size_t n)
 	snprintf(buf, n, "%d(%%rbx)", symtab[idx].offset_bytes);
 }
 
+/*
+ * emit_lea_sym — endereço do L-value em %rax (para passar parâmetro VAR).
+ */
+static void emit_lea_sym(int idx)
+{
+	int hops;
+
+	if (idx < 0)
+		return;
+	hops = lexlevel - symtab[idx].lexlevel;
+	if (hops <= 0) {
+		fprintf(objfile, "\tleaq %d(%%rbp), %%rax\n",
+			symtab[idx].offset_bytes);
+		return;
+	}
+	emit_frame_ptr(symtab[idx].lexlevel);
+	fprintf(objfile, "\tleaq %d(%%rbx), %%rax\n",
+		symtab[idx].offset_bytes);
+}
+
+/*
+ * emit_load_sym / emit_store_sym
+ * ------------------------------
+ * Se o formal é VAR (is_ref): o slot em %rbp guarda um PONTEIRO →
+ * movq slot, %rcx ; load/store (%rcx).
+ * Senão: endereço direto (com hops se necessário).
+ */
 static void emit_load_sym(int idx, int type, const char *fallback)
 {
 	char addr[64];
 
+	if (idx >= 0 && symtab[idx].objtype == PARAMTYPE && symtab[idx].is_ref) {
+		/* VAR: slot guarda endereço */
+		fprintf(objfile, "\tmovq %d(%%rbp), %%rcx\n",
+			symtab[idx].offset_bytes);
+		emit_load(type, "(%rcx)");
+		return;
+	}
 	sym_addr(idx, fallback, addr, sizeof addr);
 	emit_load(type, addr);
 }
@@ -70,11 +149,53 @@ static void emit_store_sym(int idx, int type, const char *fallback)
 {
 	char addr[64];
 
+	if (idx >= 0 && symtab[idx].objtype == PARAMTYPE && symtab[idx].is_ref) {
+		fprintf(objfile, "\tmovq %d(%%rbp), %%rcx\n",
+			symtab[idx].offset_bytes);
+		emit_store(type, "(%rcx)");
+		return;
+	}
 	sym_addr(idx, fallback, addr, sizeof addr);
 	emit_store(type, addr);
 }
 
-/* Empilha o static link do callee (frame onde o subprog foi declarado) */
+/* ====================================================================== */
+/* 2) Recuperação sintática (panic mode)                                  */
+/* ====================================================================== */
+
+/* Pontos seguros: delimitadores onde o parse consegue “se reancorar”. */
+static int is_sync_token(int tok)
+{
+	switch (tok) {
+		case ';':
+		case END:
+		case THEN:
+		case ELSE:
+		case DO:
+		case UNTIL:
+		case ')':
+		case '.':
+		case BEGIN:
+		case EOF:
+			return 1;
+	}
+	return 0;
+}
+
+/* Avança tokens até achar um sync (não decide se consome o sync — isso é do match). */
+static void panic_sync(void)
+{
+	while (lookahead != EOF && !is_sync_token(lookahead))
+		lookahead = gettoken(targetfile);
+}
+
+/*
+ * emit_push_static_link(decl_level)
+ * ---------------------------------
+ * Empilha o access link que o CALLEE espera em 16(%rbp):
+ *   hops==0 → filho chamado do pai → push %rbp do caller
+ *   hops>0  → irmão/ancestral → caminha a cadeia e push desse frame
+ */
 static void emit_push_static_link(int decl_level)
 {
 	int hops = lexlevel - decl_level;
@@ -97,17 +218,38 @@ static int is_int64_type(int t)
 	return t == INT64;
 }
 
-/* Carrega literal FLT32 via .rodata (não existe movss $3.14, %xmm0) */
+/*
+ * Literal float via bits IEEE no registrador (portável PE/ELF;
+ * evita .rodata intercalado ou rip-relative frágil no link).
+ */
+static void emit_flt_literal(const char *lex, int as64)
+{
+	if (as64) {
+		double d = atof(lex);
+		unsigned long long bits = 0;
+		memcpy(&bits, &d, sizeof bits);
+		fprintf(objfile, "\tmovabsq $0x%llx, %%rax\n", bits);
+		fprintf(objfile, "\tmovq %%rax, %%xmm0\n");
+	} else {
+		float f = (float)atof(lex);
+		unsigned int bits = 0;
+		memcpy(&bits, &f, sizeof bits);
+		fprintf(objfile, "\tmovl $0x%x, %%eax\n", bits);
+		fprintf(objfile, "\tmovd %%eax, %%xmm0\n");
+	}
+	(void)float_label;
+	(void)float_lex;
+	(void)float_is64;
+}
+
 static void emit_flt32_literal(const char *lex)
 {
-	int id = float_label++;
+	emit_flt_literal(lex, 0);
+}
 
-	fprintf(objfile, "\t.section .rodata\n");
-	fprintf(objfile, "\t.align 4\n");
-	fprintf(objfile, ".LC%d:\n", id);
-	fprintf(objfile, "\t.float %s\n", lex);
-	fprintf(objfile, "\t.section .text\n");
-	fprintf(objfile, "\tmovss .LC%d(%%rip), %%xmm0\n", id);
+static void emit_deferred_rodata(void)
+{
+	/* literais já emitidos como immediates */
 }
 
 /* Converte acumulador de from → to (promoção INT/FLT na atribuição/ops) */
@@ -161,6 +303,7 @@ static void emit_promote_stack_to_float(int left_type, int result_type)
 	}
 }
 
+/* emit_load / emit_store / emit_push_acc / emit_neg — acumulador tipado */
 static void emit_load(int type, const char *addr)
 {
 	switch (type) {
@@ -306,35 +449,61 @@ static void describe_seen(char *buf, size_t n)
 	snprintf(buf, n, "%s", token_name(lookahead));
 }
 
-/* match: se ok, consome; senão NÃO avança token e NÃO dá exit (só syn_errors). */
+/* ====================================================================== */
+/* 4) Núcleo LL(1): match / program / idlist / block / parmlist           */
+/* ====================================================================== */
+
+/*
+ * match(required)
+ * ---------------
+ * Caso feliz: lookahead == required → gettoken (consome).
+ * Caso erro: syn_errors++, mensagem, SEM exit(-2) da aula.
+ * Política de sync (teste 07):
+ *   - se lookahead já é sync e ≠ required → NÃO consome (caller usa ;)
+ *   - senão consome 1 token + panic até sync; se sync==required, consome
+ */
 void match(int required)
 {
-	if (has_error)
-		return;
-
 	if (lookahead == required) {
 		lookahead = gettoken(targetfile);
 		return;
 	}
 
-	has_error = 1;
-	/* SEM: syn_errors++ (sintaxe; resumo no main) */
+	/* SEM: syn_errors++ */
 	syn_errors++;
 	if (lookahead == EOF) {
 		fprintf(stderr, "EOF prematuro na linha %d (esperado %s)\n",
 			line, token_name(required));
-	} else {
+		return;
+	}
+	{
 		char seen[MAXSTRLEN+4];
 		describe_seen(seen, sizeof seen);
 		fprintf(stderr, "token inesperado %s na linha %d (esperado %s)\n",
 			seen, line, token_name(required));
 	}
+	/*
+	 * Panic mode: se o lookahead já é sync (; END THEN …), NÃO consome —
+	 * deixa o caller (stmtlist etc.) usar o delimitador. Evita engolir o
+	 * próximo statement (ex.: buraco em ')' seguido de 'if' sem THEN).
+	 */
+	if (is_sync_token(lookahead) && lookahead != required)
+		return;
+	lookahead = gettoken(targetfile);
+	panic_sync();
+	if (lookahead == required)
+		lookahead = gettoken(targetfile);
 }
 
-void program(void) // checked
+/*
+ * program — PROGRAM ID ( idlist ) ; block .
+ * Abre nível léxico 1, emite .text; o body do block vira label main.
+ */
+void program(void)
 {
 	float_label = 0;
 	current_proc_label[0] = '\0';
+	current_func_desc = -1;
 	fprintf(objfile, "\t.text\n");
 	match(PROGRAM);
 	match(ID);
@@ -351,15 +520,19 @@ void program(void) // checked
 	symtab_release();
 	lexlevel--;
 	match('.');
+	emit_deferred_rodata();
 }
 
-/* Version 3: devolve first = índice do 1º símbolo do lote [first, nextentry) */
+/*
+ * idlist — ID { , ID }; devolve first = nextentry ANTES dos appends.
+ * O lote fechado é [first, symtab_nextentry). Checa redeclaração no nível.
+ */
 int idlist(void)
 {
 	int first = symtab_nextentry;
 
 _IDHEAD:
-	if (has_error)
+	if (lookahead != ID)
 		return first;
 	/* SEM: redeclaração no mesmo lexlevel → sem_errors */
 	if (symtab_lookup_at_level(lexeme, lexlevel) >= 0) {
@@ -378,6 +551,13 @@ _IDHEAD:
 	return first;
 }
 
+/*
+ * block — [VAR …] { PROCEDURE|FUNCTION … ; } BEGIN stmtlist END
+ *
+ * Ordem de emissão: subprogramas (P_nome) ANTES do corpo. O programa
+ * emite .globl main / main: + enter; no END carrega `resultado`→%eax
+ * e leave/ret. Funções: epílogo ainda move ret_offset → %eax/%xmm0.
+ */
 void block(void)
 {
 	int i1, i2, t, objtype;
@@ -388,16 +568,13 @@ void block(void)
 	int ty;
 	int locals;
 	int param_bytes;
-
-	if (has_error)
-		return;
+	int saved_func_desc;
+	int is_program_body;
 
 	if (lookahead == VAR) {
 		match(VAR);
 		objtype = VARIABLE;
 	_idlist_head:
-		if (has_error)
-			return;
 		/*[[1a]]*/ i1 = idlist(); /*[[1a]]*/
 		match(':');
 		i2 = symtab_nextentry;
@@ -429,72 +606,112 @@ void block(void)
 			symtab[descriptor].objtype = objtype;
 			symtab[descriptor].type = ty;
 			symtab[descriptor].lexlevel = lexlevel;
+			snprintf(symtab[descriptor].asm_label, MAXSTRLEN + 1,
+				"P_%s", sbpname);
 		}
 		/* SEM: abre nível do corpo (params + locais) */
 		lexlevel++;
 		upper_bound[lexlevel] = symtab_nextentry;
 		symtab_init_frame_level(lexlevel);
 		parmlist();
-		/* SEM: offsets de parâmetro L→R (último em 24(%rbp)); guarda param_bytes */
 		param_bytes = symtab_finalize_param_offsets(lexlevel);
-		if (descriptor >= 0)
+		if (descriptor >= 0) {
 			symtab[descriptor].param_bytes = param_bytes;
+			symtab_capture_signature(descriptor, lexlevel);
+		}
 		if (funcflg) {
 			match(':');
 			ty = type();
-			if (descriptor >= 0)
+			if (descriptor >= 0) {
 				symtab[descriptor].type = ty;
+				/* SEM: slot de retorno no frame da função */
+				symtab[descriptor].ret_offset =
+					symtab_alloc_return_slot(lexlevel, ty);
+			}
 		}
 		match(';');
 		strncpy(saved_label, current_proc_label, MAXSTRLEN);
 		saved_label[MAXSTRLEN] = 0;
-		strncpy(current_proc_label, sbpname, MAXSTRLEN);
+		saved_func_desc = current_func_desc;
+		if (descriptor >= 0)
+			strncpy(current_proc_label, symtab[descriptor].asm_label,
+				MAXSTRLEN);
+		else
+			strncpy(current_proc_label, sbpname, MAXSTRLEN);
 		current_proc_label[MAXSTRLEN] = 0;
+		current_func_desc = funcflg ? descriptor : -1;
 		block();
 		strncpy(current_proc_label, saved_label, MAXSTRLEN);
 		current_proc_label[MAXSTRLEN] = 0;
-		/* SEM: fecha nível do subprog */
+		current_func_desc = saved_func_desc;
+		/* SEM: fecha nível do subprog (assinatura já capturada no descritor) */
 		symtab_release();
 		lexlevel--;
 		match(';');
-		if (has_error)
-			return;
 	}
 
-	/* SEM: prólogo de ativação — AllocSize = bytes das locais deste nível */
+	/* SEM: prólogo — main no programa; P_nome nos subprogs */
 	locals = symtab_local_frame_size(lexlevel);
-	if (current_proc_label[0])
+	is_program_body = (lexlevel == 1 && current_proc_label[0] == '\0');
+	if (is_program_body) {
+		fprintf(objfile, "\t.globl main\n");
+		fprintf(objfile, "main:\n");
+	} else if (current_proc_label[0]) {
 		fprintf(objfile, "%s:\n", current_proc_label);
+	}
 	fprintf(objfile, "\tenter $%d, $0\n", locals);
 
 	match(BEGIN);
 	stmtlist();
 	match(END);
 
-	/* SEM: epílogo — leave; ret só em procedure/function (lexlevel>1) */
-	fprintf(objfile, "\tleave\n");
-	if (lexlevel > 1)
+	/* SEM: epílogo */
+	if (is_program_body) {
+		int ridx = symtab_lookup_at_level("resultado", 1);
+		if (ridx >= 0)
+			emit_load_sym(ridx, symtab[ridx].type, "resultado");
+		else
+			fprintf(objfile, "\tmovl $0, %%eax\n");
+		fprintf(objfile, "\tleave\n");
 		fprintf(objfile, "\tret\n");
+	} else {
+		if (current_func_desc >= 0) {
+			int ro = symtab[current_func_desc].ret_offset;
+			int rt = symtab[current_func_desc].type;
+			char addr[32];
+			snprintf(addr, sizeof addr, "%d(%%rbp)", ro);
+			emit_load(rt, addr);
+		}
+		fprintf(objfile, "\tleave\n");
+		fprintf(objfile, "\tret\n");
+	}
 }
 
+/*
+ * parmlist — [ ( [VAR] idlist : type { ; [VAR] idlist : type } ) ]
+ * Marca is_ref se viu VAR; batch PARAMTYPE; offsets vêm no finalize do block.
+ */
 void parmlist(void)
 {
 	int i1, i2, vartype;
+	int is_var;
 
 	if (lookahead == '(') {
 		match('(');
 	_again:
-		if (has_error)
-			return;
+		is_var = 0;
 		if (lookahead == VAR) {
 			match(VAR);
+			is_var = 1;
 		}
 		i1 = idlist();
 		i2 = symtab_nextentry;
 		match(':');
 		vartype = type();
-		/* SEM: lote de parâmetros (offset definitivo no finalize após ')' ) */
+		/* SEM: lote de parâmetros; VAR → is_ref */
 		symtab_update_symbols_type_batch(i1, i2, vartype, PARAMTYPE);
+		if (is_var)
+			symtab_mark_params_ref(i1, i2, 1);
 		if (lookahead == ';') {
 			match(';');
 			goto _again;
@@ -506,8 +723,6 @@ void parmlist(void)
 void stmtlist(void)
 {
 _stmt_head:
-	if (has_error)
-		return;
 	stmt();
 	if (lookahead == ';') {
 		match(';');
@@ -515,44 +730,136 @@ _stmt_head:
 	}
 }
 
-/* Avalia e empilha args L→R; devolve bytes empilhados (p/ limpar após call) */
-int arglist(void)
+/*
+ * Empilha argumentos L→R conforme assinatura do descritor (desc>=0).
+ * VAR → endereço (leaq); value → valor. Devolve bytes empilhados.
+ */
+static int emit_arglist_for(int desc)
 {
 	int bytes = 0;
-	int t;
+	int n = 0;
+	int expected = (desc >= 0) ? symtab[desc].nparams : -1;
 
-	if (has_error)
+	if (lookahead != '(') {
+		if (expected > 0) {
+			fprintf(stderr,
+				"erro semantico na linha %d: faltam argumentos na chamada\n",
+				line);
+			sem_errors++;
+		}
 		return 0;
-	if (lookahead != '(')
-		return 0;
+	}
 
 	match('(');
 	if (lookahead == ')') {
 		match(')');
+		if (expected > 0) {
+			fprintf(stderr,
+				"erro semantico na linha %d: faltam argumentos na chamada\n",
+				line);
+			sem_errors++;
+		}
 		return 0;
 	}
-_EXPRHEAD:
-	if (has_error)
-		return bytes;
-	t = expr(TYPE_VOID);
-	emit_push_acc(t ? t : INT32);
-	/* slot de 8 B na pilha (pushq / subq $8) */
-	bytes += 8;
+
+_ARG:
+	{
+		int is_ref = 0;
+		int fty = 0;
+
+		if (desc >= 0 && n < symtab[desc].nparams) {
+			is_ref = symtab[desc].params[n].is_ref;
+			fty = symtab[desc].params[n].type;
+		}
+		if (is_ref) {
+			char aname[MAXSTRLEN+1];
+			int aidx;
+
+			if (lookahead != ID) {
+				fprintf(stderr,
+					"erro semantico na linha %d: parametro VAR exige variavel\n",
+					line);
+				sem_errors++;
+				expr(TYPE_VOID);
+			} else {
+				strncpy(aname, lexeme, MAXSTRLEN);
+				aname[MAXSTRLEN] = 0;
+				match(ID);
+				aidx = symtab_lookup(aname);
+				if (aidx < 0) {
+					fprintf(stderr,
+						"erro semantico na linha %d: identificador '%s' nao declarado\n",
+						line, aname);
+					sem_errors++;
+				} else if (symtab[aidx].objtype != VARIABLE &&
+					   symtab[aidx].objtype != PARAMTYPE) {
+					fprintf(stderr,
+						"erro semantico na linha %d: parametro VAR exige variavel\n",
+						line);
+					sem_errors++;
+				} else {
+					if (fty && !iscompat(fty, symtab[aidx].type))
+						;
+					emit_lea_sym(aidx);
+					fprintf(objfile, "\tpushq %%rax\n");
+				}
+			}
+		} else {
+			int t = expr(TYPE_VOID);
+			if (fty && t && !iscompat(fty, t))
+				;
+			emit_push_acc(t ? t : INT32);
+		}
+		bytes += 8;
+		n++;
+	}
 	if (lookahead == ',') {
 		match(',');
-		goto _EXPRHEAD;
+		goto _ARG;
 	}
 	match(')');
+
+	if (expected >= 0 && n != expected) {
+		fprintf(stderr,
+			"erro semantico na linha %d: quantidade de argumentos incorreta (%d vs %d)\n",
+			line, n, expected);
+		sem_errors++;
+	}
 	return bytes;
+}
+
+int arglist(void)
+{
+	return emit_arglist_for(-1);
+}
+
+static void emit_call_subprog(int desc, const char *name)
+{
+	int arg_bytes;
+	int cleanup;
+	const char *lab;
+
+	arg_bytes = emit_arglist_for(desc);
+	emit_push_static_link(symtab[desc].lexlevel);
+	lab = symtab[desc].asm_label[0] ? symtab[desc].asm_label : name;
+	fprintf(objfile, "\tcall %s\n", lab);
+	cleanup = arg_bytes + 8;
+	if (cleanup)
+		fprintf(objfile, "\taddq $%d, %%rsp\n", cleanup);
 }
 
 int loopcount = 1;
 
+/* ====================================================================== */
+/* 5) Statements: atribuição, call, IF / WHILE / REPEAT                   */
+/* ====================================================================== */
+
+/*
+ * stmt — ID (:= | call) | BEGIN | IF | REPEAT | WHILE | ε
+ * IF/WHILE/UNTIL: expr(BOOL) + testl %eax + jz (rótulos 1..4 da aula no código).
+ */
 void stmt(void)
 {
-	if (has_error)
-		return;
-
 	int lbl1, lbl2;
 	char name[MAXSTRLEN+1];
 
@@ -581,33 +888,37 @@ void stmt(void)
 
 				match(ASGN);
 				rhs_type = expr(TYPE_VOID);
-				/* SEM: compatibilidade := — lub deve permanecer o tipo do LHS */
-				merged = iscompat(lhs_type, rhs_type);
-				if (lhs_type && merged && merged != lhs_type) {
-					fprintf(stderr,
-						"erro semantico na linha %d: incompatibilidade de tipos em atribuicao\n",
-						line);
-					sem_errors++;
+				/* SEM: atribuição ao nome da função = valor de retorno */
+				if (idx >= 0 && symtab[idx].objtype == FUNCTYPE) {
+					char addr[32];
+					if (lhs_type)
+						emit_convert(rhs_type, lhs_type);
+					snprintf(addr, sizeof addr, "%d(%%rbp)",
+						symtab[idx].ret_offset);
+					emit_store(lhs_type ? lhs_type : INT32, addr);
+				} else {
+					merged = iscompat(lhs_type, rhs_type);
+					if (lhs_type && merged && merged != lhs_type) {
+						fprintf(stderr,
+							"erro semantico na linha %d: incompatibilidade de tipos em atribuicao\n",
+							line);
+						sem_errors++;
+					}
+					if (lhs_type)
+						emit_convert(rhs_type, lhs_type);
+					emit_store_sym(idx, lhs_type ? lhs_type : INT32, name);
 				}
-				if (lhs_type)
-					emit_convert(rhs_type, lhs_type);
-				/* SEM: store tipado (+ hops de static link se não-local) */
-				emit_store_sym(idx, lhs_type ? lhs_type : INT32, name);
-			} else {
-				/* SEM: chamada — args + static link + call + limpa pilha */
-				int arg_bytes = arglist();
-				int cleanup;
-
-				if (idx >= 0 &&
-				    (symtab[idx].objtype == PROCTYPE ||
-				     symtab[idx].objtype == FUNCTYPE)) {
-					emit_push_static_link(symtab[idx].lexlevel);
-					fprintf(objfile, "\tcall %s\n", name);
-					cleanup = arg_bytes + 8; /* args + static link */
-					if (cleanup)
-						fprintf(objfile, "\taddq $%d, %%rsp\n",
-							cleanup);
-				}
+			} else if (idx >= 0 &&
+				   (symtab[idx].objtype == PROCTYPE ||
+				    symtab[idx].objtype == FUNCTYPE)) {
+				/* SEM: chamada de procedimento/função como stmt */
+				emit_call_subprog(idx, name);
+			} else if (lookahead == '(') {
+				fprintf(stderr,
+					"erro semantico na linha %d: '%s' nao e subprograma\n",
+					line, name);
+				sem_errors++;
+				emit_arglist_for(-1);
 			}
 			break;
 		}
@@ -628,6 +939,8 @@ void stmt(void)
 					line);
 				sem_errors++;
 			}
+			/* testar o 0/1 em %eax (não as flags do cmpl) */
+			fprintf(objfile, "\ttestl %%eax, %%eax\n");
 			/*1 false → após then/else */ fprintf(objfile, "\tjz .L%d\n", lbl1 = lbl2 = loopcount++);
 			match(THEN);
 			stmt();
@@ -655,6 +968,7 @@ void stmt(void)
 					line);
 				sem_errors++;
 			}
+			fprintf(objfile, "\ttestl %%eax, %%eax\n");
 			/*2 enquanto falso, repete */ fprintf(objfile, "\tjz .L%d\n", lbl1);
 			break;
 		}
@@ -670,6 +984,7 @@ void stmt(void)
 					line);
 				sem_errors++;
 			}
+			fprintf(objfile, "\ttestl %%eax, %%eax\n");
 			/*2 falso → saída */ fprintf(objfile, "\tjz .L%d\n", lbl2 = loopcount++);
 			match(DO);
 			stmt();
@@ -682,6 +997,14 @@ void stmt(void)
 	}
 }
 
+/* ====================================================================== */
+/* 6) Tipos: type() / iscompat / is_op_compat                             */
+/* ====================================================================== */
+
+/*
+ * type — keyword de declaração → enum VOID..FLT64 (NÃO é o token cru).
+ * integer→INT32, real→FLT32, double→FLT64, boolean→BOOL.
+ */
 int type(void)
 {
 	int return_type;
@@ -707,6 +1030,11 @@ int type(void)
 	return return_type;
 }
 
+/*
+ * iscompat(acctype, newtype) — grade ESTRITA (decisão D2).
+ * Compatível → tipo resultante; senão stderr + sem_errors + 0.
+ * VOID/0 absorve. INT≔FLT na atribuição é barrado no stmt (LHS fixo).
+ */
 int iscompat(int acctype, int newtype)
 {
 	int a, b;
@@ -744,12 +1072,20 @@ int iscompat(int acctype, int newtype)
 }
 
 /* SEM: operador × tipo acumulado; 0 = inválido (+ sem_errors) */
+/*
+ * is_op_compat(acctype, oper)
+ * ---------------------------
+ * '/' → promove caminho float (resultado FLT32 mesmo com INT/INT).
+ * DIV/MOD → só inteiros. AND → BOOL. Demais ops seguem iscompat depois.
+ */
 int is_op_compat(int acctype, int oper)
 {
 	switch (acctype) {
 		case VOID:
 			if (oper == '+' || oper == '-')
 				return INT32;
+			if (oper == '/')
+				return FLT32;
 			if (oper == NOT)
 				return BOOL;
 			break;
@@ -759,7 +1095,10 @@ int is_op_compat(int acctype, int oper)
 			break;
 		case INT32:
 		case INT64:
-			if (oper == '+' || oper == '-' || oper == '*' || oper == '/' ||
+			/* `/` é divisão real (texto do professor) → FLT32 */
+			if (oper == '/')
+				return FLT32;
+			if (oper == '+' || oper == '-' || oper == '*' ||
 			    oper == DIV || oper == MOD)
 				return acctype;
 			break;
@@ -798,6 +1137,10 @@ int isotimes(void)
 	return 0;
 }
 
+/*
+ * apply_otimes — codegen de * / div mod and.
+ * Esquerdo está na pilha; direito no acumulador. '/' usa divss (real).
+ */
 static void apply_otimes(int op, int type, int left_type)
 {
 	emit_promote_stack_to_float(left_type, type);
@@ -839,7 +1182,6 @@ static void apply_otimes(int op, int type, int left_type)
 				fprintf(objfile, "\timulq (%%rsp), %%rax\n");
 				fprintf(objfile, "\taddq $8, %%rsp\n");
 				break;
-			case '/':
 			case DIV:
 				fprintf(objfile, "\tmovq %%rax, %%rbx\n");
 				fprintf(objfile, "\tpopq %%rax\n");
@@ -858,13 +1200,12 @@ static void apply_otimes(int op, int type, int left_type)
 		}
 		return;
 	}
-	/* INT32 / BOOL */
+	/* INT32 / BOOL — `/` promovido a FLT antes; aqui só DIV inteiro */
 	switch (op) {
 		case '*':
 			fprintf(objfile, "\timull (%%rsp), %%eax\n");
 			fprintf(objfile, "\taddq $8, %%rsp\n");
 			break;
-		case '/':
 		case DIV:
 			fprintf(objfile, "\tmovl %%eax, %%ebx\n");
 			fprintf(objfile, "\tpopq %%rax\n");
@@ -885,6 +1226,7 @@ static void apply_otimes(int op, int type, int left_type)
 	}
 }
 
+/* apply_oplus — codegen de + e - tipados (pilha + acumulador). */
 static void apply_oplus(int op, int type, int left_type)
 {
 	emit_promote_stack_to_float(left_type, type);
@@ -931,29 +1273,40 @@ static void apply_oplus(int op, int type, int left_type)
 	}
 }
 
+/* ====================================================================== */
+/* 7) Expressões: atributos herdado (param) + sintetizado (return)        */
+/* ====================================================================== */
+
 /*
- * expr(inherited): smpexpr com VOID (não herda BOOL cedo — senão quebra "if a<b");
- * relop → BOOL; senão iscompat(inherited, left).
+ * expr(inherited)
+ * ---------------
+ * smpexpr começa com VOID (não herdar BOOL cedo — senão "if a<b" quebra:
+ * o 'a' sozinho não é BOOL). Se vier relop → compara, setcc, retorna BOOL.
+ * Senão → iscompat(inherited, left)  // aqui o BOOL do IF/WHILE entra.
+ *
+ * Float: setcc ANTES de addq $8 (flags do ucomi* não podem ser clobberadas).
  */
 int expr(int inherited)
 {
 	int rel;
 	int left_type;
 	int right_type;
+	int merged;
 
-	if (has_error)
-		return 0;
 	left_type = smpexpr(VOID);
 	if ((rel = isrelop())) {
 		emit_push_acc(left_type);
 		match(lookahead);
 		right_type = smpexpr(left_type ? left_type : VOID);
-		/* SEM: operandos do relop compatíveis; resultado BOOL p/ jz */
-		if (!iscompat(left_type, right_type))
+		merged = iscompat(left_type, right_type);
+		if (!merged)
 			return 0;
-		/* left na pilha; right no acumulador → 0/1 em %eax */
-		if (is_float_type(left_type)) {
-			if (left_type == FLT64) {
+		/* SEM: usa tipo fundido para escolher cmpl vs ucomiss */
+		if (is_float_type(merged)) {
+			if (right_type && right_type != merged)
+				emit_convert(right_type, merged);
+			emit_promote_stack_to_float(left_type, merged);
+			if (merged == FLT64) {
 				fprintf(objfile, "\tmovsd %%xmm0, %%xmm1\n");
 				fprintf(objfile, "\tmovsd (%%rsp), %%xmm0\n");
 				fprintf(objfile, "\tucomisd %%xmm1, %%xmm0\n");
@@ -962,7 +1315,7 @@ int expr(int inherited)
 				fprintf(objfile, "\tmovss (%%rsp), %%xmm0\n");
 				fprintf(objfile, "\tucomiss %%xmm1, %%xmm0\n");
 			}
-			fprintf(objfile, "\taddq $8, %%rsp\n");
+			/* sete/setcc ANTES do addq — addq clobbera flags do ucomi* */
 			fprintf(objfile, "\tmovl $0, %%eax\n");
 			switch (rel) {
 				case '=':  fprintf(objfile, "\tsete %%al\n"); break;
@@ -972,7 +1325,8 @@ int expr(int inherited)
 				case '>':  fprintf(objfile, "\tseta %%al\n"); break;
 				case GEQ:  fprintf(objfile, "\tsetae %%al\n"); break;
 			}
-		} else if (is_int64_type(left_type)) {
+			fprintf(objfile, "\taddq $8, %%rsp\n");
+		} else if (is_int64_type(merged)) {
 			fprintf(objfile, "\tpopq %%rbx\n");
 			fprintf(objfile, "\tcmpq %%rax, %%rbx\n");
 			fprintf(objfile, "\tmovl $0, %%eax\n");
@@ -1008,6 +1362,12 @@ int expr(int inherited)
  * _F = fator (* / div mod and); _T = termo (+ -).
  * acctype = atributo herdado/acumulado; retorno = tipo sintetizado.
  */
+/*
+ * smpexpr(acctype) — termo/fator LL(1) com otimes (* / div mod and) e oplus (+ -).
+ * acctype = atributo herdado/acumulado; retorno = tipo sintetizado.
+ * Fatores: ID (var / := / call de função), UINT, FLT, (expr), TRUE, FALSE.
+ * Marcas [[0]] (normaliza acumulador) e [[1]] (lookup do ID).
+ */
 int smpexpr(int acctype)
 {
 	/*[[0]]*/ /* SEM: inicia acumulador de tipo (VOID se nada herdado) */
@@ -1016,36 +1376,29 @@ int smpexpr(int acctype)
 	int unary = 0;
 	char name[MAXSTRLEN+1];
 	int newtype = TYPE_VOID;
+	int op_t;
 
 	if (acctype == 0)
 		acctype = TYPE_VOID;
 	/*[[0]]*/
 
-	if (has_error)
-		return 0;
-
 	if (lookahead == '+' || lookahead == '-') {
 		unary = lookahead;
-		/* SEM: unário só em numérico */
-		if (!is_op_compat(acctype == 0 ? VOID : acctype, unary))
-			;
+		op_t = is_op_compat(acctype == 0 ? VOID : acctype, unary);
+		if (op_t)
+			acctype = op_t;
 		match(lookahead);
 	}
 
-_T: /* início de termo (após +|- binário) */
-	if (has_error)
-		return 0;
-_F: /* início/continuação de fator (após *|/|…) */
-	if (has_error)
-		return 0;
-
+_T:
+_F:
 	newtype = VOID;
 	switch (lookahead) {
 		case ID: {
 			int idx;
 			int lhs_type;
 
-			/*[[1]]*/ /* SEM: fator ID — lookup + load/store tipado */
+			/*[[1]]*/ /* SEM: fator ID — lookup / call / load / store */
 			strncpy(name, lexeme, MAXSTRLEN);
 			name[MAXSTRLEN] = 0;
 			match(ID);
@@ -1057,43 +1410,88 @@ _F: /* início/continuação de fator (após *|/|…) */
 				sem_errors++;
 				lhs_type = 0;
 				newtype = 0;
+				if (lookahead == '(')
+					emit_arglist_for(-1);
+			} else if (symtab[idx].objtype == FUNCTYPE) {
+				lhs_type = symtab[idx].type;
+				newtype = lhs_type;
+				if (lookahead == ASGN) {
+					int rhs_type;
+					char addr[32];
+					match(ASGN);
+					rhs_type = expr(TYPE_VOID);
+					if (lhs_type)
+						emit_convert(rhs_type, lhs_type);
+					snprintf(addr, sizeof addr, "%d(%%rbp)",
+						symtab[idx].ret_offset);
+					emit_store(lhs_type ? lhs_type : INT32, addr);
+				} else {
+					emit_call_subprog(idx, name);
+				}
+			} else if (symtab[idx].objtype == PROCTYPE) {
+				fprintf(stderr,
+					"erro semantico na linha %d: procedure '%s' nao e valor\n",
+					line, name);
+				sem_errors++;
+				newtype = 0;
+				if (lookahead == '(' || lookahead == ASGN)
+					;
+				else
+					;
+				if (lookahead == '(')
+					emit_arglist_for(idx);
 			} else {
 				lhs_type = symtab[idx].type;
 				newtype = lhs_type;
-			}
-			if (lookahead == ASGN) {
-				int rhs_type;
-				int merged;
+				if (lookahead == ASGN) {
+					int rhs_type;
+					int merged;
 
-				match(ASGN);
-				rhs_type = expr(TYPE_VOID);
-				/* SEM: := — compatibilidade LHS/RHS */
-				merged = iscompat(lhs_type, rhs_type);
-				if (lhs_type && merged && merged != lhs_type) {
-					fprintf(stderr,
-						"erro semantico na linha %d: incompatibilidade de tipos em atribuicao\n",
-						line);
-					sem_errors++;
-					newtype = 0;
-				} else {
-					newtype = lhs_type ? lhs_type : rhs_type;
+					match(ASGN);
+					rhs_type = expr(TYPE_VOID);
+					merged = iscompat(lhs_type, rhs_type);
+					if (lhs_type && merged && merged != lhs_type) {
+						fprintf(stderr,
+							"erro semantico na linha %d: incompatibilidade de tipos em atribuicao\n",
+							line);
+						sem_errors++;
+						newtype = 0;
+					} else {
+						newtype = lhs_type ? lhs_type : rhs_type;
+					}
+					if (lhs_type)
+						emit_convert(rhs_type, lhs_type);
+					emit_store_sym(idx, lhs_type ? lhs_type : INT32, name);
+				} else if (lhs_type) {
+					emit_load_sym(idx, lhs_type, name);
 				}
-				if (lhs_type)
-					emit_convert(rhs_type, lhs_type);
-				emit_store_sym(idx, lhs_type ? lhs_type : INT32, name);
-			} else if (lhs_type) {
-				emit_load_sym(idx, lhs_type, name);
 			}
-			/* SEM: funde tipo do fator no acumulador */
 			acctype = iscompat(acctype, newtype);
 			/*[[1]]*/
 			break;
 		}
+		case TRUE:
+			fprintf(objfile, "\tmovl $1, %%eax\n");
+			match(TRUE);
+			newtype = BOOL;
+			acctype = iscompat(acctype, newtype);
+			break;
+		case FALSE:
+			fprintf(objfile, "\tmovl $0, %%eax\n");
+			match(FALSE);
+			newtype = BOOL;
+			acctype = iscompat(acctype, newtype);
+			break;
 		case FLT:
-			/* SEM: literal FLT → .rodata + movss (nunca movss $3.14) */
-			emit_flt32_literal(lexeme);
+			/* se o acumulador já é FLT64, emite .double direto */
+			if (acctype == FLT64) {
+				emit_flt_literal(lexeme, 1);
+				newtype = FLT64;
+			} else {
+				emit_flt_literal(lexeme, 0);
+				newtype = FLT32;
+			}
 			match(FLT);
-			newtype = FLT32;
 			acctype = iscompat(acctype, newtype);
 			break;
 		case UINT:
@@ -1102,16 +1500,26 @@ _F: /* início/continuação de fator (após *|/|…) */
 			newtype = INT32;
 			acctype = iscompat(acctype, newtype);
 			break;
-		default:
+		case '(':
 			match('(');
 			newtype = expr(acctype);
 			match(')');
 			acctype = iscompat(acctype, newtype);
 			break;
+		default:
+			/* fator inválido — recupera sem cascata infinita */
+			fprintf(stderr,
+				"token inesperado %s na linha %d (esperado fator)\n",
+				lexeme[0] ? lexeme : token_name(lookahead), line);
+			syn_errors++;
+			if (lookahead != EOF && !is_sync_token(lookahead))
+				lookahead = gettoken(targetfile);
+			newtype = 0;
+			break;
 	}
 
-	/* SEM: promoção INT→FLT no acumulador após o fator */
-	if (is_float_type(acctype) && newtype && !is_float_type(newtype))
+	/* promove o valor do fator ao tipo acumulado (INT→FLT ou FLT32→FLT64) */
+	if (acctype && newtype && newtype != acctype)
 		emit_convert(newtype, acctype);
 
 	if (unary == '-') {
@@ -1122,15 +1530,17 @@ _F: /* início/continuação de fator (após *|/|…) */
 	}
 
 	if (otimesflg) {
-		/* SEM: aplica *|/|div|mod|and tipado (esquerda já na pilha) */
 		apply_otimes(otimesflg, acctype ? acctype : INT32, otimes_left);
 		otimesflg = 0;
 	}
 
 	if (isotimes()) {
-		/* SEM: is_op_compat; empurra esquerda e lê próximo fator */
-		if (!is_op_compat(acctype, lookahead))
-			;
+		op_t = is_op_compat(acctype, lookahead);
+		if (op_t) {
+			if (is_float_type(op_t) && !is_float_type(acctype) && acctype)
+				emit_convert(acctype, op_t);
+			acctype = op_t;
+		}
 		emit_push_acc(acctype ? acctype : INT32);
 		otimes_left = acctype ? acctype : INT32;
 		otimesflg = lookahead;
@@ -1139,14 +1549,14 @@ _F: /* início/continuação de fator (após *|/|…) */
 	}
 
 	if (oplusflg) {
-		/* SEM: aplica +|- tipado */
 		apply_oplus(oplusflg, acctype ? acctype : INT32, oplus_left);
 		oplusflg = 0;
 	}
 
 	if (lookahead == '+' || lookahead == '-') {
-		if (!is_op_compat(acctype, lookahead))
-			;
+		op_t = is_op_compat(acctype, lookahead);
+		if (op_t)
+			acctype = op_t;
 		emit_push_acc(acctype ? acctype : INT32);
 		oplus_left = acctype ? acctype : INT32;
 		oplusflg = lookahead;

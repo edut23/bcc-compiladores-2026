@@ -1,3 +1,7 @@
+/*
+ * parser.h — API do parser LL(1) + tipos + contadores de erro.
+ * Implementação e codegen: parser.c (ver cabeçalho do .c).
+ */
 #pragma once
 
 #include <stdio.h>

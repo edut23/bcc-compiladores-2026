@@ -1,36 +1,98 @@
 # MyPas
 
-Compilador Pascal da disciplina de **Compiladores**. Nesta etapa o foco é a análise léxica, o parser LL(1) da sintaxe (diagramas de Grogono), o **início da geração de código** x86 (AT&T) para expressões, atribuição e controle (`IF` / `WHILE` / `REPEAT`), e a **verificação de tipos** em expressões (`expr` / `smpexpr`) com atributos herdados e sintetizados.
+Compilador Pascal (recorte MyPas) da disciplina de **Compiladores**. Gera assembly **x86-64 GAS (AT&T)** executável: o arquivo de saída é texto assembly (não um binário). Com `as` + `gcc` (ou link equivalente) monta e liga um programa cujo `main` devolve o valor da variável `resultado` no código de saída do processo.
 
-O executável chama-se `mypas`. Os cabeçalhos ficam em `include/`.
+**Integrantes:** Edu Teodoro · Rafa (rafa-dk)
+
+O executável chama-se `mypas`. Cabeçalhos em `include/`.
 
 ---
 
-## Compilar e executar
+## Compilar o compilador
 
 ```bash
 make              # gera ./mypas
 make clean        # remove .o
 make mostlyclean  # remove .o, executável e a.out
-make test-iskeyword
 ```
 
-### Uso
+Ambiente esperado na correção: **Linux** com `gcc` / `make` / `as`.
+
+---
+
+## Uso
 
 ```bash
 ./mypas                        # erro: argv[1] obrigatório
-./mypas entrada.pas            # objeto em a.out (se 0 erros)
-./mypas entrada.pas saida.s    # objeto no 2º argumento
+./mypas entrada.pas            # assembly em a.out (só se 0 erros)
+./mypas entrada.pas saida.s    # assembly no 2º argumento
 ```
 
 | Fluxo | Destino |
 |-------|---------|
-| código objeto (assembly) | `a.out` ou `argv[2]` — **apagado** se houver erros |
-| diagnóstico / resumo | **stderr** apenas (sem stdin/stdout no fluxo principal) |
+| código objeto (assembly textual) | escrito primeiro em arquivo **temporário**; só com `syn_errors+sem_errors==0` é promovido a `a.out` / `argv[2]` |
+| em falha | remove **apenas** o temporário (não apaga um `saida.s` preexistente de outra rodada) |
+| diagnóstico / resumo | **stderr** (sem stdin no fluxo principal) |
 
-`match()` **não** chama `exit`: incrementa `syn_errors`, liga `has_error` e retorna. Erros semânticos incrementam `sem_errors`. No fim: se `syn_errors+sem_errors>0` → remove a saída e imprime o resumo; `main` retorna ≠ 0.
+---
 
-Ações semânticas no parser estão marcadas com `/* SEM: … */` (e `[[0]]`/`[[1]]` da aula) — úteis na apresentação.
+## Montar, ligar e executar
+
+`a.out` / `saida.s` é **assembly textual**, não o binário final.
+
+```bash
+# 1) compilar Pascal → GAS
+./mypas testes-eraldo/01_correto_aritmetica.pas out.s
+
+# 2) montar
+as --64 -o out.o out.s
+
+# 3) ligar (entry = main)
+gcc -o prog out.o
+
+# 4) executar e ver o código de saída (= variável resultado)
+./prog ; echo $?
+```
+
+### Suíte `testes-eraldo` (01–10)
+
+| # | Arquivo | Esperado |
+|---|---------|----------|
+| 01 | `01_correto_aritmetica.pas` | exit **65** |
+| 02 | `02_correto_controle.pas` | exit **20** |
+| 03 | `03_correto_reais.pas` | exit **6** |
+| 04 | `04_correto_subprogramas.pas` | exit **41** |
+| 05 | `05_correto_escopos.pas` | exit **117** |
+| 06 | `06_erro_comentario.pas` | syn≥1; sem `.s` válido |
+| 07 | `07_erro_sintaxe_recuperacao.pas` | **vários** syn_errors (≥2); sem travar |
+| 08 | `08_erro_tipos.pas` | vários sem_errors (tipos / BOOL em IF) |
+| 09 | `09_erro_simbolos_nao_declarados.pas` | 2× não declarado |
+| 10 | `10_erro_escopo_redeclaracao.pas` | redeclarado + uso fora de escopo |
+
+Nos corretos, o programa principal declara `resultado: integer` e o epílogo de `main` faz `movl resultado, %eax` + `leave` / `ret`.
+
+---
+
+## Decisões de implementação
+
+| Tema | Escolha |
+|------|---------|
+| Acesso a não-locais | **Static link** em `16(%rbp)` (hops via `%rbx`) |
+| Inteiro / real | `integer`→**INT32** (`%eax`); `real`→**FLT32** (`%xmm0`); `double`→**FLT64** |
+| `/` | divisão **real** (promove a FLT32, `divss`); `div`/`mod` permanecem inteiros |
+| `true` / `false` | fatores BOOL (`movl $1` / `$0`) |
+| Parâmetro `VAR` | passa **endereço** (`leaq` + `pushq`); callee usa indireção |
+| Função | chamada como fator; retorno em `%eax` / `%xmm0`; `nome := expr` preenche slot de retorno |
+| Labels GAS de procedures | prefixo `P_` (ex.: `P_externa`) |
+| Literais float | bits IEEE (`movl`/`movd` ou `movabsq`/`movq`) — portável PE/ELF |
+| Relacionais float | `setcc` **antes** de `addq $8` (flags do `ucomi*` não podem ser clobberadas) |
+
+### Limitações honestas
+
+- Sem biblioteca Pascal `read` / `write` (I/O); verificação via exit code de `resultado`.
+- Sem `OR`/`NOT` como operadores de expressão (BOOL via `true`/`false`/relacionais cobre a suíte).
+- Sem arrays, records, `for`/`case`/`goto`, `const`/`type`/`label`.
+- `VAR` por referência no subconjunto exercitado pelos testes (formais escalares).
 
 ---
 
@@ -39,127 +101,65 @@ Ações semânticas no parser estão marcadas com `/* SEM: … */` (e `[[0]]`/`[
 ```
 argv[1] (obrigatório)             → targetfile
     → gettoken()                  lexer.c
-    → lookahead / match()         parser.c
+    → lookahead / match()         parser.c  (panic sync; syn_errors)
     → program()                   parser.c
-         ├─ type() / symtab_batch → tipo na tabela (códigos 1–6)
-         ├─ expr(inherited) / smpexpr(acctype) + iscompat
-         ├─ labels IF/WHILE/REPEAT
-         └─ codegen GAS           → objfile (a.out ou argv[2])
+         ├─ type() / symtab_batch → INT32/FLT32/… + assinatura PROC/FUNC
+         ├─ expr / smpexpr + iscompat / is_op_compat
+         ├─ IF/WHILE/REPEAT (condição BOOL)
+         └─ codegen GAS (.globl main, P_*, frames, static link)
     → stderr (erros + resumo) ou silêncio se ok
 ```
 
 | Arquivo | Papel |
 |---------|--------|
-| `main.c` | CLI (`argv[1]`/`argv[2]`), `program()`, resumo/remove saída se erros |
-| `lexer.c` / `include/lexer.h` | Tokens, `lexeme[]`, comentários `{...}`, contador `line`, `isNUM` |
-| `parser.c` / `include/parser.h` | Parser LL(1) MyPas + codegen + verificação de tipos (`iscompat`) |
-| `keywords.c` / `include/keywords.h` | Palavras-reservadas e `iskeyword()` |
-| `symtab.c` / `include/symtab.h` | Symtab: `lookup` / `append` / `update_symbols_type_batch` / `release`; campos `type`, `objtype`, `lexlevel`, `offset` |
-| `vmachine.c` / `include/vmachine.h` | Acumulador e pilha (ainda não linkados no Makefile) |
-| `include/tokens.h` | `ID`, `UINT`, `FLT`, `ASGN`, `LEQ`, `NEQ`, `GEQ` |
+| `main.c` | CLI; saída via temporário + rename; resumo se erros |
+| `lexer.c` | Tokens, comentários `{...}`, `line` |
+| `parser.c` | LL(1) + codegen + tipos + recovery |
+| `keywords.c` | Palavras-reservadas |
+| `symtab.c` | Symtab, offsets, assinatura (`nparams`, `is_ref`, tipos) |
 
 ---
 
-## Linguagem reconhecida
+## Linguagem reconhecida (recorte)
 
 ```
 program  → PROGRAM ID ( idlist ) ; block .
-idlist   → ID { , ID }
 block    → [ VAR idlist : type ; { idlist : type ; } ]
            { (PROCEDURE | FUNCTION) ID parmlist [ : type ] ; block ; }
            BEGIN stmtlist END
 parmlist → [ ( [VAR] idlist : type { ; [VAR] idlist : type } ) ]
-stmtlist → stmt { ; stmt }
-stmt     → ID [ := expr | arglist ]
-         | BEGIN stmtlist END
-         | IF expr THEN stmt [ ELSE stmt ]
-         | REPEAT stmtlist UNTIL expr
-         | WHILE expr DO stmt
-         | ε
+stmt     → ID [ := expr | arglist ] | BEGIN … | IF … | WHILE … | REPEAT … | ε
 type     → INTEGER | REAL | DOUBLE | BOOLEAN
 expr     → smpexpr [ relop smpexpr ]
-smpexpr  → [ + | - ] factor { ( * | / | DIV | MOD | AND ) factor } { ( + | - ) term }
-relop    → < | <= | <> | > | >= | =
 ```
 
-- Palavras-reservadas são reconhecidas no léxico (`iskeyword`); `begin` não é `ID`.
-- `*` `/` `div` `mod` `and` têm precedência sobre `+` `-`.
-- Sinal unário opcional no início da expressão simples (`-a+b`).
-- Atribuição `:=` é associativa à direita (`x := y := 1` dentro de expressão).
-- Newline é espaço em branco (Pascal), não delimitador de sentença.
-- Comentários `{ ... }`. Dentro do comentário, `\{` e `\}` são literais.
-- `expr(inherited)` / `smpexpr(acctype)` devolvem o **tipo** da expressão; `iscompat` promove ou rejeita pares incompatíveis.
+- `*` `/` `div` `mod` `and` precedem `+` `-`.
+- Comentários `{ ... }` (`\{` / `\}` literais dentro).
+- Ações semânticas no parser: `/* SEM: … */` e `[[0]]` / `[[1]]`.
 
-### Convenção de tipos (`include/parser.h`)
+### Tipos (`include/parser.h`)
 
-| Código | Enum | Origem típica no MyPas |
-|-------:|------|------------------------|
-| 1 | `VOID` | início / sem expectativa |
-| 2 | `BOOL` | palavra `boolean`; resultado de relacional |
+| Código | Enum | Origem |
+|-------:|------|--------|
+| 1 | `VOID` | sem expectativa |
+| 2 | `BOOL` | `boolean`; resultado de relacional; `true`/`false` |
 | 3 | `INT32` | `integer`; literal `UINT` |
-| 4 | `INT64` | inteiro 64-bit (codegen `movq`) |
-| 5 | `FLT32` | `real`; literal `FLT` |
+| 4 | `INT64` | inteiro 64-bit |
+| 5 | `FLT32` | `real`; literal `FLT`; resultado de `/` |
 | 6 | `FLT64` | `double` |
 
-`type()` mapeia keywords → esses códigos. Declarações usam `idlist()` (devolve o 1º índice do lote) + `symtab_update_symbols_type_batch(i1,i2,t,objtype)`. `objtype`: `VARIABLE` / `FUNCTYPE` / `PROCTYPE` / `PARAMTYPE`.
-
-**Offsets (GAS / `%rbp`):** locais negativos (`-4(%rbp)`, …); parâmetros a partir de `24(%rbp)` (slot `16(%rbp)` = static link). Codegen de `ID` usa offset; se `lexlevel` do símbolo &lt; atual, emite hops `movq 16(%rbp), %rbx` (repetidos) e acessa `delta(%rbx)`.
-
-**Subprogramas:** rótulo + `enter $locais, $0` / `leave` / `ret`; chamada = empilhar args + `push` do static link + `call` + limpar pilha.
-
-Ainda **não** entram (constam nos diagramas, mas a aula ainda não chegou): `const`/`type`/`label`, `for`/`case`/`goto`/`with`, `not`/`or`/`true`/`false` como fator, arrays, records, etc.
-
-### Tokens
-
-| Token | Forma | Exemplo |
-|--------|--------|---------|
-| ID | `[A-Za-z][A-Za-z0-9_]*` (se não for palavra-reservada) | `x`, `soma1` |
-| palavra-reservada | ver `keywords.c` | `program`, `begin`, `div` |
-| UINT | literal numérico sem `.` / `E` (`isNUM`) | `42` |
-| FLT | literal com `.` ou expoente | `3.14`, `1e3` |
-| ASGN | `:=` | `b := a` |
-| LEQ / NEQ / GEQ | `<=` `<>` `>=` | `a <= b` |
-| operadores | `+ - * / ( ) < > =` | — |
-| delimitadores | `,` `:` `;` `.` | — |
-
-### Geração de código (etapa atual)
-
-- **INT32 / BOOL:** acumulador `%eax`; `movl` / `pushq` / `addl` / `imull` / …
-- **INT64:** acumulador `%rax`; `movq` / `addq` / `imulq` / …
-- **FLT32 / FLT64:** acumulador `%xmm0`; `movss`/`movsd`; ops `addss`/`mulss`/…; literais via `.section .rodata` + `.float` + `movss .LCn(%rip), %xmm0` (**nunca** `movss $3.14`)
-- Relacionais: `cmpl`/`cmpq`/`ucomiss` + `setcc` → `0`/`1` em `%eax` (para `jz` de `IF`/`WHILE`/`REPEAT`)
-- Atribuição tipada + `cvtsi2ss` quando INT promove a FLT; checa LHS/RHS via `iscompat`
-- Controle: rótulos `.Ln` e saltos `jz` / `jmp` (`loopcount`)
-
-O `.s` ainda **não** é um programa linkável completo (faltam `_start`/`main` e runtime), mas procedures já têm frame + static link coerentes.
+**Offsets:** locais `-N(%rbp)`; parâmetros a partir de `24(%rbp)` (`16(%rbp)` = static link).
 
 ---
 
-## Erros na linha de comando
+## Erros
 
-Todas as mensagens vão para **stderr**, com o número da linha. O token visto é o lexema (ou a palavra-reservada), não o código interno (`1024`, `0x10000`, …).
+Todas as mensagens em **stderr**, com número de linha. `match()` **não** chama `exit`: incrementa `syn_errors`, sincroniza em `;` `END` `THEN` `ELSE` `DO` `UNTIL` `)` `.` `BEGIN` EOF, e segue (vários diagnósticos no mesmo arquivo).
 
-| Situação | Mensagem (stderr) |
-|----------|-------------------|
+| Situação | Comportamento |
+|----------|----------------|
 | sem `argv[1]` | `uso: mypas <entrada.pas> [saida.s]` |
-| arquivo de entrada inexistente | `arquivo '...' nao encontrado` |
-| token errado | `token inesperado ... na linha N (esperado ...)` (+ `syn_errors`) |
-| fim de arquivo no meio | `EOF prematuro na linha N (esperado ...)` |
-| `{` sem `}` | `comentario nao fechado na linha N` |
-| não declarado / redeclarado | `erro semantico ... nao declarado` / `redeclarado` (`sem_errors`) |
-| tipos em `:=` / ops / IF | mensagens semânticas já existentes (`sem_errors`) |
-| qualquer erro ao final | `compilacao falhou: N erro(s) sintatico(s), M erro(s) semantico(s)` |
-
-```bash
-./mypas ok.pas out.s          # exit 0; out.s permanece
-./mypas bad.pas out.s         # exit 1; out.s removido + resumo
-```
-
----
-
-## Continuidade após erro
-
-1. `match()` imprime o diagnóstico, `syn_errors++`, liga `has_error` e **não** consome o token.
-2. Rotinas com `goto` retornam se `has_error` (evita laço infinito).
-3. Semânticos continuam o parse e acumulam `sem_errors`.
-4. Sem `exit` no `match`; `main` decide o status no fim.
+| token errado / EOF | `syn_errors++` + mensagem |
+| `{` sem `}` | comentário não fechado |
+| não declarado / redeclarado / tipos | `sem_errors++` |
+| fim com erros | remove só o temporário; resumo; exit ≠ 0 |
